@@ -1,50 +1,39 @@
 # smith.hx
 
-A declarative Helix plugin manager backed by Steel's
-[Forge](https://github.com/mattwparas/steel/tree/master/crates/forge).
-Plugins listed in `init.scm` are installed with Forge and loaded at startup.
-Manager-owned packages removed from `init.scm` are uninstalled as a group.
+面向 Helix（Steel 插件分支）的声明式插件管理器，基于 Steel 官方包管理器 [Forge](https://github.com/mattwparas/steel/tree/master/crates/forge)。
 
-## Demo
+本分支在原版 `kn66/smith.hx` 基础上重点增强了**声明式懒加载（Lazy Loading）**与**启动性能优化**：
 
-Declare plugins in `init.scm`, then use `:smith-list` to inspect the managed
-plugins in the `*smith-list*` scratch buffer:
+- **内存缓存与零冗余 I/O**：缓存 `registry.scm`，已安装且未变更的插件启动时不再重复写盘，也不再在 `smith-init` 中二次重复加载。
+- **全能声明式 `smith-plugin` 子句**（支持任意顺序组合）：
+  - `(cmd ...)`：按命令名懒加载，自动生成轻量级全局桩函数；首次执行 `:命令` 或触发快捷键时加载插件、执行 `(config ...)` 并透传参数，后续直调真实函数零开销。
+  - `(event ...)`：按 Helix 钩子事件（如 `'document-opened`、`'post-insert-char` 等）懒加载。
+  - `(defer)` / `(defer ms)`：延迟到 Helix 完成首屏渲染后在事件循环加载（或延迟指定毫秒数）。
+  - `(lazy #true|#false)`：显式指定懒加载或立即加载；声明了 `cmd` / `event` / `defer` 时自动开启懒加载，并自动提取 `(bind ...)` 中以 `:` 开头的命令生成桩函数。
+  - `(enabled expr)`：声明式开关；设为 `#false` 时跳过加载与快捷键绑定，但保留声明状态，不会被 `smith-prune` 误卸载。
+  - `(entry "file.scm")`：显式指定入口文件，同时自动支持 `foo.hx` 包名识别 `foo.scm` 入口。
+- **内置加载状态与耗时分析**：`:smith-list` 展示实时加载状态与耗时，新增 `:smith-profile` 按加载耗时排序输出报告。
 
-![smith.hx plugin declaration and list demo](assets/smith-list-demo.gif)
+## 环境要求
 
-![smith.hx plugin declaration and list](assets/smith-list.png)
+- 启用 Steel 支持编译的 Helix
+- `PATH` 中可用的 `forge` 命令
 
-## Requirements
+## 安装
 
-- Helix built with Steel support
-- Steel's `forge` executable on `PATH`
-
-A full Steel installation includes Forge:
-
-```sh
-git clone https://github.com/mattwparas/steel.git
-cd steel
-cargo xtask install
-```
-
-## Installation
-
-Install this manager directly with Forge:
+通过 Forge 直接安装本仓库：
 
 ```sh
-forge pkg install --git https://github.com/kn66/smith.hx.git
+forge pkg install --git https://github.com/00lllooolll00/smith.hx.git --force
 ```
 
-No copy, symlink, or installer script is required. Forge installs the module as
-`smith.hx/smith.scm` under Steel's `cogs` directory.
+本地开发仓库安装：
 
-## Declare plugins in init.scm
+```sh
+forge install /path/to/smith.hx --force
+```
 
-Add the manager import, plugin declarations, synchronization, plugin settings,
-and keybindings to the Helix Steel `init.scm`. This example installs
-[`forest.hx`](https://github.com/Ra77a3l3-jar/forest.hx), uses its persistent
-`snacks` sidebar, hides common generated directories, and binds the explorer to
-`Space e`:
+## 在 `init.scm` 中声明插件
 
 ```scheme
 (require (only-in "smith.hx/smith.scm"
@@ -52,57 +41,60 @@ and keybindings to the Helix Steel `init.scm`. This example installs
                   smith-prune
                   smith-init))
 
+;; 1. 命令懒加载 + 自动快捷键绑定（打开文件零开销，首次按 Space e 时加载）
 (smith-plugin "https://github.com/Ra77a3l3-jar/forest.hx.git"
+  (cmd "forest-open" "forest-close")
   (config
-   ;; Use 'right instead of 'left to move the sidebar.
    (forest-configure! 'left #:ignore (list ".git" "target" "__pycache__"))
-
-   ;; Select 'snacks (persistent sidebar) or 'mini (floating).
-   (forest-set-style! 'snacks))
-
-  ;; Open or focus forest.hx with Space e in normal mode. Bindings are data,
-  ;; so the keymap macro does not cross Smith's delayed evaluation boundary.
+   (forest-set-style! 'mini))
   (bind
    ("normal" ("space" "e") ":forest-open")))
 
-;; Synchronize after every smith-plugin declaration has been evaluated.
+;; 2. 仅声明 (lazy #true) + (bind ...)，自动从 ":Git" 推导懒加载命令
+(smith-plugin "https://github.com/00lllooolll00/xit.hx.git"
+  (lazy #true)
+  (cmd "Git" "git" "git-diff")
+  (bind
+   ("normal" ("space" "g") ":Git")))
+
+;; 3. 首屏渲染后延迟加载（常驻 UI / 后台类插件推荐）
+(smith-plugin "https://github.com/Ra77a3l3-jar/moka.hx.git"
+  (defer 20)
+  (config
+   (moka-bufferline-enable!)
+   (moka-enable!)))
+
+;; 4. 事件触发懒加载
+(smith-plugin "https://github.com/Xerxes-2/wakatime.hx.git"
+  (event 'document-opened 'document-saved))
+
+;; 5. 临时禁用插件（保留安装状态，不被 smith-prune 清理）
+(smith-plugin "https://github.com/mtul0729/helix-fcitx-focus.git"
+  (enabled #false))
+
+;; 所有 smith-plugin 声明完成后执行同步与延迟调度
 (smith-init)
 ```
 
-Each declaration is passed to `forge pkg install --git <git-url>`. Any git URL
-accepted by Forge can be used, including GitLab, Codeberg, self-hosted HTTPS or
-SSH repositories, and local `file://` URLs. GitHub repositories additionally
-support the short `owner/repository` form.
+### 子句说明
 
-Smith reads the root installation path reported by Forge, obtains the package
-name from that directory, and detects conventional entry files such as
-`helix.scm` or `<package-name>.scm`. This is why the example needs only the
-repository URL even though `forest.hx` declares the package name `forest` and
-uses `forest.scm` as its entry.
+所有子句均可以任意顺序出现（也支持合并多个同类子句）：
 
-For an unconventional package, the explicit form remains available as
-`(smith-plugin (source package-name entry-file [revision]) ...)`.
+| 子句 | 说明 |
+| :--- | :--- |
+| `(init form ...)` | 在安装/加载前直接在 `init.scm` 顶层作用域执行，不可引用插件导出 |
+| `(config form ...)` | 延迟求值的配置代码；立即加载插件在启动后执行，懒加载插件在**首次加载完成瞬间**执行一次 |
+| `(bind (mode (keys ...) cmd) ...)` | 声明式全局快捷键，启动时注册；若启用懒加载，会自动为 `":cmd"` 目标注册命令桩 |
+| `(cmd name ...)` | 注册懒加载命令（支持 `"oil"`、`":oil"` 或符号 `oil`），自动启用懒加载 |
+| `(event ev ...)` | 注册 Helix hook（如 `'document-opened`），首次触发时加载插件并执行配置 |
+| `(defer)` / `(defer ms)` | 首屏渲染后调度加载；无参数或 `0` 使用 `enqueue-thread-local-callback`，正整数使用延迟毫秒回调 |
+| `(lazy #true \| #false)` | 显式覆盖自动懒加载判定（未写任何触发子句时默认立即加载，保持向后兼容） |
+| `(enabled expr)` | 布尔开关；`#false` 时不加载、不绑定快捷键，也不被 `smith-prune` 移除 |
+| `(entry "file.scm")` | 覆盖自动入口检测，也可继续使用四元组 `(source name entry [branch])` |
 
-Forms under `(init ...)` run directly in the normal `init.scm` environment before
-the package is installed or loaded, so they must not reference plugin exports.
-Configuration forms under `(config ...)` are quoted by `smith-plugin` and
-evaluated only after the package has been installed and loaded. Global bindings
-under `(bind ...)` use `(mode (key ...) command)` data and are registered without
-passing Helix's `keymap` macro through delayed evaluation. Clauses may appear in
-any order and each clause may appear once; Smith always executes them as `init`,
-load, `config`, then `bind`.
+## Helix 命令
 
-When one or more declarations were evaluated, `smith-init` removes
-manager-owned packages absent from the declarations. Forge packages installed
-independently of this manager are not touched.
-
-Disable pruning temporarily with `(smith-init #false)`. Force pruning
-when there are no declarations with `(smith-init #true)`.
-
-## Optional Helix commands
-
-To use commands such as `:smith-list` and `:smith-prune`, expose the manager
-functions from the Helix Steel `helix.scm`:
+在 `helix.scm` 中导出所需命令后，即可在 Helix 命令行直接调用：
 
 ```scheme
 (require (only-in "smith.hx/smith.scm"
@@ -110,7 +102,6 @@ functions from the Helix Steel `helix.scm`:
                   smith-init
                   smith-self-update
                   smith-ensure
-                  smith-plugin
                   smith-configure!
                   smith-lock
                   smith-restore
@@ -121,13 +112,13 @@ functions from the Helix Steel `helix.scm`:
                   smith-disable
                   smith-load
                   smith-load-all
-                  smith-list))
+                  smith-list
+                  smith-profile))
 
 (provide smith-install
          smith-init
          smith-self-update
          smith-ensure
-         smith-plugin
          smith-configure!
          smith-lock
          smith-restore
@@ -138,70 +129,25 @@ functions from the Helix Steel `helix.scm`:
          smith-disable
          smith-load
          smith-load-all
-         smith-list)
+         smith-list
+         smith-profile)
 ```
 
-Available commands include:
+常用命令：
 
 ```text
-:smith-list
-:smith-install owner/repo
-:smith-update
-:smith-update package-name
-:smith-remove package-name
-:smith-prune
-:smith-disable package-name
-:smith-enable package-name
-:smith-self-update
-:smith-lock
-:smith-restore
+:smith-list          查看所有插件的实时加载状态、触发方式与耗时
+:smith-profile       按加载耗时降序展示性能剖析报告
+:smith-load <name>   手动加载指定懒加载插件并执行其配置
+:smith-update [name] 更新全部或指定插件
+:smith-prune         卸载未在 init.scm 中声明的托管插件
+:smith-lock          生成版本锁文件 smith-lock.scm
+:smith-restore       按锁文件精确恢复所有插件提交
+:smith-self-update   更新 smith.hx 自身
 ```
 
-`smith-list` opens the installed plugin list in a scratch buffer named
-`*smith-list*`.
+## 运行测试
 
-`smith-update` reinstalls managed plugins with Forge's `--force` option.
-`smith-self-update` similarly reinstalls this manager through Forge; reload
-the Steel configuration afterward.
-
-## Lock file
-
-Create a lock file from the exact commits currently installed by Forge:
-
-```text
-:smith-lock
+```sh
+python3 -m unittest discover -s tests -v
 ```
-
-Smith writes `<helix-config>/steel/plugins/smith-lock.scm`. Commit this file
-with your Helix configuration to reproduce the same plugin versions elsewhere.
-Each entry records the package name, source URL, entry file, enabled state, and
-the installed git commit SHA.
-
-Restore every managed plugin at the locked commits with:
-
-```text
-:smith-restore
-```
-
-Restoration runs `forge pkg install --git <source> --rev <sha> --force`, checks
-out and verifies the exact locked SHA in the installed package, replaces the
-Smith registry only after all packages restore successfully, and reloads enabled
-plugins. Both commands optionally accept another lock-file path when called
-from Scheme.
-
-## Storage
-
-The manager stores its ownership and load metadata at:
-
-```text
-<helix-config>/steel/plugins/registry.scm
-```
-
-Forge owns the installed package files:
-
-```text
-<STEEL_HOME>/cogs/<package-name>/
-```
-
-This registry boundary prevents pruning from uninstalling unrelated Forge
-packages.

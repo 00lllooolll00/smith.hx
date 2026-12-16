@@ -463,6 +463,152 @@ class SmithLazyLoadingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("PROFILE-AND-ENTRY-OK", result.stdout)
 
+    def test_zero_config_auto_discover_global_lazy_and_cache(self):
+        """验证 (smith-setup! #:lazy #true) 零手写自动发现 provide 命令、过滤常量/宏、自动发现 config 子模块及缓存命中。"""
+        with tempfile.TemporaryDirectory(prefix="smith-autodiscover-test-") as tmp:
+            root = Path(tmp)
+            steel_home = root / "steel_home"
+            config_dir = root / "config"
+            config_dir.mkdir(parents=True, exist_ok=True)
+            write_helix_mocks(steel_home, config_dir)
+
+            # 插件 1：导出多个函数 + 常量 + 宏，不手写 (cmd ...)
+            install_fake_plugin(
+                steel_home,
+                "auto-plug",
+                "auto-plug.scm",
+                '''
+(provide auto-hello auto-add AUTO-CONST *auto-var* auto-macro auto-cfg!)
+(define AUTO-CONST "const-val")
+(define *auto-var* 123)
+(define *prefix* "raw")
+(define-syntax auto-macro
+  (syntax-rules ()
+    [(auto-macro x) x]))
+(define (auto-cfg! p) (set! *prefix* p))
+(define (auto-hello name) (string-append *prefix* ":" name))
+(define auto-add (lambda (a b) (+ a b)))
+''',
+            )
+            # 插件 2：包含入口文件 + config 里 require 的子模块
+            install_fake_plugin(
+                steel_home,
+                "multi-plug",
+                "multi-plug.scm",
+                '''
+(provide multi-main)
+(define (multi-main) "MAIN-OK")
+''',
+            )
+            install_fake_plugin(
+                steel_home,
+                "multi-plug",
+                "multi-menu.scm",
+                '''
+(provide multi-menu)
+(define (multi-menu) "MENU-OK")
+''',
+            )
+            # 插件 3：在全局 lazy 下显式 (lazy #false) 强制立即加载
+            install_fake_plugin(
+                steel_home,
+                "force-eager",
+                "force-eager.scm",
+                '''
+(provide force-eager-ready)
+(define (force-eager-ready) #true)
+''',
+            )
+
+            reg_dir = config_dir / "steel" / "plugins"
+            reg_dir.mkdir(parents=True, exist_ok=True)
+            (reg_dir / "registry.scm").write_text(
+                '(("auto-plug" "https://github.com/u/auto-plug.git" "auto-plug.scm" #false #true) '
+                '("multi-plug" "https://github.com/u/multi-plug.git" "multi-plug.scm" #false #true) '
+                '("force-eager" "https://github.com/u/force-eager.git" "force-eager.scm" #false #true))\n',
+                encoding="utf-8",
+            )
+
+            script_body = r'''
+(require (only-in "smith.hx/smith.scm"
+                  smith-setup!
+                  smith-plugin
+                  smith-init
+                  smith-loaded?
+                  smith-commands-cache-path
+                  smith-refresh-cache))
+
+(define (assert-eq label actual expected)
+  (unless (equal? actual expected)
+    (error (string-append label ": expected " (to-string expected) ", got " (to-string actual)))))
+
+;; 一行开启全局自动按需加载，无需手写任何 (cmd ...)
+(smith-setup! #:lazy #true)
+
+(smith-plugin "https://github.com/u/auto-plug.git"
+  (config (auto-cfg! "auto")))
+
+(smith-plugin "https://github.com/u/multi-plug.git"
+  (config (require (only-in "multi-plug/multi-menu.scm" multi-menu))))
+
+(smith-plugin "https://github.com/u/force-eager.git"
+  (lazy #false))
+
+(smith-init)
+
+;; 启动时：auto-plug 与 multi-plug 均未加载，force-eager 已立即加载
+(assert-eq "auto-plug lazy" (smith-loaded? "auto-plug") #false)
+(assert-eq "multi-plug lazy" (smith-loaded? "multi-plug") #false)
+(assert-eq "force-eager loaded" (smith-loaded? "force-eager") #true)
+
+;; 确认常量与宏未被误注册为桩
+(assert-eq "AUTO-CONST not stubbed"
+           (with-handler (lambda (_) 'not-defined) (eval-string "AUTO-CONST"))
+           'not-defined)
+(assert-eq "auto-macro not stubbed"
+           (with-handler (lambda (_) 'not-defined) (eval-string "auto-macro"))
+           'not-defined)
+
+;; 直接调用自动发现的命令，触发加载 + config + 参数透传
+(assert-eq "auto-hello" (eval-string "(auto-hello \"world\")") "auto:world")
+(assert-eq "auto-plug loaded now" (smith-loaded? "auto-plug") #true)
+(assert-eq "auto-add" (eval-string "(auto-add 20 22)") 42)
+
+;; 直接调用 config 子模块导出的 multi-menu，同样自动触发加载！
+(assert-eq "multi-menu" (eval-string "(multi-menu)") "MENU-OK")
+(assert-eq "multi-plug loaded now" (smith-loaded? "multi-plug") #true)
+(assert-eq "multi-main" (eval-string "(multi-main)") "MAIN-OK")
+
+(displayln "AUTO-DISCOVER-OK")
+'''
+            script_path = root / "case.scm"
+            script_path.write_text(script_body, encoding="utf-8")
+            env = os.environ.copy()
+            env["STEEL_HOME"] = str(steel_home)
+
+            # 第 1 次运行：自动扫描并写入 commands-cache.scm
+            r1 = subprocess.run(
+                ["steel", str(script_path)],
+                capture_output=True, text=True, encoding="utf-8", env=env, timeout=30,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertIn("AUTO-DISCOVER-OK", r1.stdout)
+
+            cache_file = reg_dir / "commands-cache.scm"
+            self.assertTrue(cache_file.exists(), "应自动生成 commands-cache.scm")
+            os.utime(cache_file, (1577836800, 1577836800))
+            before_mtime = os.path.getmtime(cache_file)
+
+            # 第 2 次运行：完全命中缓存，不应重写 commands-cache.scm
+            r2 = subprocess.run(
+                ["steel", str(script_path)],
+                capture_output=True, text=True, encoding="utf-8", env=env, timeout=30,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn("AUTO-DISCOVER-OK", r2.stdout)
+            after_mtime = os.path.getmtime(cache_file)
+            self.assertEqual(before_mtime, after_mtime, "缓存命中时不应重写 commands-cache.scm")
+
 
 if __name__ == "__main__":
     unittest.main()

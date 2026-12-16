@@ -11,6 +11,9 @@
 (provide smith-root
          smith-registry-path
          smith-registry
+         smith-commands-cache-path
+         smith-refresh-cache
+         smith-setup!
          smith-lock-path
          smith-lock
          smith-restore
@@ -59,6 +62,11 @@
 (define (smith-lock-path)
   (smith-path-join (smith-root) "smith-lock.scm"))
 
+;;@doc
+;; File where Smith caches auto-discovered command exports for lazy plugins.
+(define (smith-commands-cache-path)
+  (smith-path-join (smith-root) "commands-cache.scm"))
+
 ;; Forge installs packages below Steel's cogs directory.
 (define (smith-forge-root)
   (smith-path-join (steel-home-location) "cogs"))
@@ -91,8 +99,16 @@
 (define (smith-plugin-path name)
   (smith-path-join (smith-forge-root) name))
 
+;; Global defaults configured via (smith-setup! ...).
+(define *smith-default-lazy* #false)
+(define *smith-auto-discover* #true)
+
 ;; In-memory cache of registry.scm to avoid repeated disk reads during startup.
 (define *smith-registry-cache* #false)
+
+;; In-memory cache of commands-cache.scm: list of (plugin-name cache-key (cmd ...)).
+(define *smith-cmd-cache* #false)
+(define *smith-cmd-cache-dirty* #false)
 
 ;; Names declared by smith-ensure / smith-plugin during the current init.scm evaluation.
 ;; The registry remains the durable record of packages managed by this module.
@@ -114,6 +130,12 @@
 ;; List of (plugin-name . delay-ms) entries waiting to be scheduled by smith-init.
 (define *smith-deferred-queue* '())
 
+;; Pending (plugin-name . cmd-name) stubs batched for a single eval-string in smith-init.
+(define *smith-pending-stubs* '())
+
+;; Whether smith-init has run at least once in this session.
+(define *smith-initialized?* #false)
+
 ;; Whether the global bridge for lazy command stubs has been required.
 (define *smith-lazy-bridge-ready* #false)
 
@@ -122,6 +144,19 @@
 
 ;; Set-like hash of already-registered "plugin-name:event" hooks.
 (define *smith-registered-events* (hash))
+
+;;@doc
+;; Configure global Smith defaults (call in init.scm before smith-plugin declarations):
+;;   #:lazy #true|#false           - make plugins lazy by default (default: #false)
+;;   #:auto-discover #true|#false  - auto-scan plugin (provide ...) for lazy commands (default: #true)
+(define (smith-setup! #:lazy [lazy *smith-default-lazy*]
+                      #:auto-discover [auto-discover *smith-auto-discover*])
+  (set! *smith-default-lazy* (if lazy #true #false))
+  (set! *smith-auto-discover* (if auto-discover #true #false))
+  (string-append "smith setup: lazy="
+                 (to-string *smith-default-lazy*)
+                 ", auto-discover="
+                 (to-string *smith-auto-discover*)))
 
 (define (smith-declare-plugin! name)
   (unless (member name *smith-declared-plugin-names*)
@@ -561,6 +596,211 @@
             #false))
       bindings)))
 
+(define (smith-valid-cmd-name? name)
+  (and (string? name)
+       (not (equal? name ""))
+       (not (string-contains? name " "))
+       (not (string-contains? name "\t"))
+       (not (string-contains? name "\n"))
+       (not (string-contains? name "("))
+       (not (string-contains? name ")"))
+       (not (string-contains? name "\""))))
+
+(define (smith-extract-provide-item item)
+  (cond
+    [(symbol? item) (list (symbol->string item))]
+    [(and (list? item) (not (null? item)))
+     (let ([head (car item)])
+       (cond
+         [(and (equal? head 'contract/out) (not (null? (cdr item))) (symbol? (cadr item)))
+          (list (symbol->string (cadr item)))]
+         [(equal? head 'rename-out)
+          (let loop ([pairs (cdr item)] [acc '()])
+            (if (null? pairs)
+                acc
+                (let ([pair (car pairs)])
+                  (loop (cdr pairs)
+                        (if (and (list? pair) (= (length pair) 2) (symbol? (cadr pair)))
+                            (append acc (list (symbol->string (cadr pair))))
+                            acc)))))]
+         [else '()]))]
+    [else '()]))
+
+(define (smith-lambda-expr? expr)
+  (and (list? expr)
+       (not (null? expr))
+       (or (equal? (car expr) 'lambda)
+           (equal? (car expr) 'λ)
+           (equal? (car expr) 'case-lambda))))
+
+;; Lightweight S-expression scan of a .scm file to extract exported function names
+;; without compiling or evaluating the module.
+(define (smith-scan-file-commands path)
+  (if (not (path-exists? path))
+      '()
+      (with-handler
+        (lambda (_) '())
+        (let ([port (open-input-file path)])
+          (let loop ([provides '()] [non-fns (hash)])
+            (let ([form (with-handler (lambda (_) 'smith-eof) (read port))])
+              (cond
+                [(or (eof-object? form) (equal? form 'smith-eof))
+                 (close-port port)
+                 (smith-unique-list
+                   (filter (lambda (name)
+                             (and (smith-valid-cmd-name? name)
+                                  (not (hash-contains? non-fns name))
+                                  (not (and (starts-with? name "*") (ends-with? name "*")))))
+                           provides))]
+                [(and (list? form) (not (null? form)))
+                 (let ([head (car form)])
+                   (cond
+                     [(equal? head 'provide)
+                      (let ([names (let inner ([items (cdr form)] [out '()])
+                                     (if (null? items)
+                                         out
+                                         (inner (cdr items)
+                                                (append out (smith-extract-provide-item (car items))))))])
+                        (loop (append provides names) non-fns))]
+                     [(and (equal? head 'define-syntax)
+                           (not (null? (cdr form)))
+                           (symbol? (cadr form)))
+                      (loop provides (hash-insert non-fns (symbol->string (cadr form)) #true))]
+                     [(and (equal? head 'define)
+                           (not (null? (cdr form)))
+                           (symbol? (cadr form))
+                           (not (and (not (null? (cddr form)))
+                                     (smith-lambda-expr? (caddr form)))))
+                      (loop provides (hash-insert non-fns (symbol->string (cadr form)) #true))]
+                     [else (loop provides non-fns)]))]
+                [else (loop provides non-fns)])))))))
+
+;; Extract extra command names or sub-module paths referenced by (require ...) inside (config ...).
+(define (smith-extract-config-requires config-forms)
+  (let loop ([forms config-forms] [explicit-names '()] [module-paths '()])
+    (if (null? forms)
+        (cons (smith-unique-list explicit-names) (smith-unique-list module-paths))
+        (let ([form (car forms)])
+          (if (and (list? form) (= (length form) 2) (equal? (car form) 'require))
+              (let ([spec (cadr form)])
+                (cond
+                  [(string? spec)
+                   (loop (cdr forms) explicit-names (append module-paths (list spec)))]
+                  [(and (list? spec)
+                        (>= (length spec) 3)
+                        (equal? (car spec) 'only-in)
+                        (string? (cadr spec)))
+                   (let ([syms (filter smith-valid-cmd-name?
+                                       (map (lambda (s) (if (symbol? s) (symbol->string s) ""))
+                                            (cddr spec)))])
+                     (loop (cdr forms)
+                           (append explicit-names syms)
+                           (append module-paths (list (cadr spec)))))]
+                  [else (loop (cdr forms) explicit-names module-paths)]))
+              (loop (cdr forms) explicit-names module-paths))))))
+
+(define (smith-load-cmd-cache [refresh? #false])
+  (if (and (not refresh?) (list? *smith-cmd-cache*))
+      *smith-cmd-cache*
+      (let* ([cache-path (smith-commands-cache-path)]
+             [entries (if (path-exists? cache-path)
+                          (with-handler
+                            (lambda (_) '())
+                            (let ([port (open-input-file cache-path)])
+                              (let ([parsed (read port)])
+                                (close-port port)
+                                (if (list? parsed) parsed '()))))
+                          '())])
+        (set! *smith-cmd-cache* entries)
+        entries)))
+
+(define (smith-find-cmd-cache name entries)
+  (cond
+    [(null? entries) #false]
+    [(and (list? (car entries))
+          (= (length (car entries)) 3)
+          (equal? name (car (car entries))))
+     (car entries)]
+    [else (smith-find-cmd-cache name (cdr entries))]))
+
+(define (smith-remove-cmd-cache-entry name entries)
+  (cond
+    [(null? entries) '()]
+    [(and (list? (car entries)) (equal? name (car (car entries))))
+     (smith-remove-cmd-cache-entry name (cdr entries))]
+    [else (cons (car entries) (smith-remove-cmd-cache-entry name (cdr entries)))]))
+
+(define (smith-put-cmd-cache! name cache-key cmds)
+  (let* ([entries (smith-load-cmd-cache)]
+         [updated (cons (list name cache-key cmds)
+                        (smith-remove-cmd-cache-entry name entries))])
+    (set! *smith-cmd-cache* updated)
+    (set! *smith-cmd-cache-dirty* #true)))
+
+(define (smith-save-cmd-cache!)
+  (when (and *smith-cmd-cache-dirty* (list? *smith-cmd-cache*))
+    (smith-ensure-root!)
+    (let ([port (open-output-file (smith-commands-cache-path) #:exists 'truncate)])
+      (write *smith-cmd-cache* port)
+      (display "\n" port)
+      (close-port port))
+    (set! *smith-cmd-cache-dirty* #false)))
+
+(define (smith-invalidate-cmd-cache! [name #false])
+  (let ([entries (smith-load-cmd-cache)])
+    (set! *smith-cmd-cache*
+          (if name
+              (smith-remove-cmd-cache-entry name entries)
+              '()))
+    (set! *smith-cmd-cache-dirty* #true)
+    (smith-save-cmd-cache!)))
+
+(define (smith-discover-plugin-cmds plugin config-forms)
+  (let* ([name (smith-plugin-name plugin)]
+         [entry-path (smith-path-join (smith-plugin-path name) (smith-plugin-entry plugin))]
+         [cfg-reqs (smith-extract-config-requires config-forms)]
+         [cfg-explicit-names (car cfg-reqs)]
+         [cfg-mod-paths (cdr cfg-reqs)]
+         [cache-key (cons entry-path (cons cfg-explicit-names cfg-mod-paths))]
+         [cached (smith-find-cmd-cache name (smith-load-cmd-cache))])
+    (if (and cached (equal? (list-ref cached 1) cache-key))
+        (list-ref cached 2)
+        (let* ([entry-cmds (smith-scan-file-commands entry-path)]
+               [extra-mod-cmds
+                (let loop ([mods cfg-mod-paths] [acc '()])
+                  (if (null? mods)
+                      acc
+                      (let* ([mod (car mods)]
+                             [full (if (path-exists? mod)
+                                       mod
+                                       (smith-path-join (smith-forge-root) mod))])
+                        (loop (cdr mods)
+                              (if (and (null? cfg-explicit-names) (path-exists? full))
+                                  (append acc (smith-scan-file-commands full))
+                                  acc)))))]
+               [discovered (smith-unique-list
+                             (append entry-cmds (append extra-mod-cmds cfg-explicit-names)))])
+          (smith-put-cmd-cache! name cache-key discovered)
+          discovered))))
+
+;;@doc
+;; Rebuild the auto-discovered command cache for all installed plugins.
+(define (smith-refresh-cache)
+  (set! *smith-cmd-cache* '())
+  (set! *smith-cmd-cache-dirty* #true)
+  (let ([plugins (smith-registry)])
+    (for-each
+      (lambda (plugin)
+        (let* ([name (smith-plugin-name plugin)]
+               [meta (hash-try-get *smith-plugin-meta* name)]
+               [cfg (if meta (or (hash-try-get meta 'config) '()) '())])
+          (smith-discover-plugin-cmds plugin cfg)))
+      plugins)
+    (smith-save-cmd-cache!)
+    (string-append "refreshed command cache for "
+                   (to-string (length plugins))
+                   " plugins")))
+
 (define (smith-ensure-lazy-bridge!)
   (unless *smith-lazy-bridge-ready*
     (eval-string
@@ -584,23 +824,39 @@
                               "'")))
       (apply after args))))
 
-(define (smith-register-lazy-cmds! plugin-name cmds)
-  (let ([pending (filter (lambda (c) (not (hash-contains? *smith-registered-stubs* c))) cmds)])
-    (unless (null? pending)
+(define (smith-flush-lazy-stubs!)
+  (unless (null? *smith-pending-stubs*)
+    (let ([items *smith-pending-stubs*])
+      (set! *smith-pending-stubs* '())
       (smith-ensure-lazy-bridge!)
       (let ([defs
              (string-join
                (map
-                 (lambda (cmd)
-                   (set! *smith-registered-stubs* (hash-insert *smith-registered-stubs* cmd plugin-name))
-                   (string-append "(define (" cmd " . args) (smith-lazy-invoke! "
-                                  (smith-quote-string plugin-name)
-                                  " "
-                                  (smith-quote-string cmd)
-                                  " args))"))
-                 pending)
+                 (lambda (item)
+                   (let ([plugin-name (car item)]
+                         [cmd (cdr item)])
+                     (string-append "(define (" cmd " . args) (smith-lazy-invoke! "
+                                    (smith-quote-string plugin-name)
+                                    " "
+                                    (smith-quote-string cmd)
+                                    " args))")))
+                 items)
                "\n")])
         (eval-string defs)))))
+
+(define (smith-register-lazy-cmds! plugin-name cmds)
+  (let ([pending (filter (lambda (c)
+                           (and (smith-valid-cmd-name? c)
+                                (not (hash-contains? *smith-registered-stubs* c))))
+                         cmds)])
+    (unless (null? pending)
+      (for-each
+        (lambda (cmd)
+          (set! *smith-registered-stubs* (hash-insert *smith-registered-stubs* cmd plugin-name))
+          (set! *smith-pending-stubs* (append *smith-pending-stubs* (list (cons plugin-name cmd)))))
+        pending)
+      (when *smith-initialized?*
+        (smith-flush-lazy-stubs!)))))
 
 (define (smith-register-lazy-events! plugin-name events)
   (for-each
@@ -685,17 +941,15 @@
                                 config-forms bindings raw-cmds raw-events
                                 defer-ms lazy-flag enabled?)
   (let* ([url (smith-normalize-source source)]
-         [cmds (smith-unique-list (map smith-normalize-cmd raw-cmds))]
+         [explicit-cmds (smith-unique-list (map smith-normalize-cmd raw-cmds))]
+         [bind-cmds (smith-extract-bind-cmds bindings)]
          [events (smith-unique-list (map smith-normalize-event raw-events))]
-         [has-triggers? (or (not (null? cmds))
+         [has-triggers? (or (not (null? explicit-cmds))
                             (not (null? events))
                             (number? defer-ms))]
          [lazy? (cond
-                  [(equal? lazy-flag 'auto) has-triggers?]
+                  [(equal? lazy-flag 'auto) (or has-triggers? *smith-default-lazy*)]
                   [else (if lazy-flag #true #false)])]
-         [effective-cmds (if lazy?
-                             (smith-unique-list (append cmds (smith-extract-bind-cmds bindings)))
-                             '())]
          [mode (cond
                  [(not enabled?) 'disabled]
                  [(and lazy? (number? defer-ms)) 'defer]
@@ -710,6 +964,15 @@
                        (smith-find-spec-by-source url plugins))])
       (when plugin
         (let* ([name (smith-plugin-name plugin)]
+               [auto-cmds (if (and (equal? mode 'lazy)
+                                   (null? explicit-cmds)
+                                   *smith-auto-discover*)
+                              (smith-discover-plugin-cmds plugin config-forms)
+                              '())]
+               [effective-cmds (if (or (equal? mode 'lazy) (equal? mode 'defer))
+                                   (smith-unique-list
+                                     (append explicit-cmds (append auto-cmds bind-cmds)))
+                                   '())]
                [meta (hash 'mode mode
                            'config config-forms
                            'configured? #false
@@ -865,6 +1128,9 @@
                                 (smith-registry)))]
            [load-result (map (lambda (plugin) (smith-activate! (smith-plugin-name plugin))) targets)]
            [deferred *smith-deferred-queue*])
+      (smith-flush-lazy-stubs!)
+      (smith-save-cmd-cache!)
+      (set! *smith-initialized?* #true)
       (set! *smith-deferred-queue* '())
       (for-each (lambda (item)
                   (smith-schedule-deferred! (car item) (cdr item)))
@@ -943,6 +1209,7 @@
   (let* ([source (or path (smith-lock-path))]
          [plugins (map smith-restore-entry (smith-read-lock source))])
     (smith-save-registry! plugins)
+    (smith-invalidate-cmd-cache!)
     (smith-load-enabled plugins #true)
     (string-append "restored "
                    (to-string (length plugins))
@@ -951,6 +1218,7 @@
 
 (define (smith-update-spec plugin [dirty-action "ask"])
   (smith-forge-install! plugin #true)
+  (smith-invalidate-cmd-cache! (smith-plugin-name plugin))
   (string-append "updated " (smith-plugin-name plugin)))
 
 (define (smith-update-all plugins [dirty-action "ask"])
@@ -979,6 +1247,7 @@
     (when (and delete-files? (path-exists? (smith-plugin-path name)))
       (smith-run-forge (list "pkg" "uninstall" name)))
     (smith-save-registry! (smith-remove-spec name plugins))
+    (smith-invalidate-cmd-cache! name)
     (string-append "removed " name)))
 
 (define (smith-set-enabled! name enabled?)
@@ -1028,6 +1297,20 @@
         "No enabled plugins"
         (string-join loaded "\n"))))
 
+(define (smith-take-n items n)
+  (if (or (<= n 0) (null? items))
+      '()
+      (cons (car items) (smith-take-n (cdr items) (- n 1)))))
+
+(define (smith-format-cmd-preview cmds)
+  (let ([total (length cmds)])
+    (if (<= total 4)
+        (string-join cmds ", ")
+        (string-append (string-join (smith-take-n cmds 3) ", ")
+                       ", ... ("
+                       (to-string total)
+                       " cmds)"))))
+
 (define (smith-trigger-summary meta)
   (if (not meta)
       ""
@@ -1035,7 +1318,7 @@
              [events (or (hash-try-get meta 'events) '())]
              [defer-ms (hash-try-get meta 'defer-ms)]
              [p1 (if (not (null? cmds))
-                     (list (string-append "cmd: " (string-join cmds ", ")))
+                     (list (string-append "cmd: " (smith-format-cmd-preview cmds)))
                      '())]
              [p2 (if (not (null? events))
                      (list (string-append "event: "
